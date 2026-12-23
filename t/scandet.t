@@ -114,6 +114,15 @@ subtest 'списки й винятки' => sub {
     is until_scan($s, 1, src => '203.0.113.9', proto => 'udp', srcport => 5555), 17, 'UDP-скан';
 };
 
+subtest 'власна адреса роутера' => sub {
+    for my $f (4, 6) {
+        my $own = $f == 4 ? '203.0.113.1' : '2001:db8::1';
+        my $s = RosSim->new(scalar gen('', family => $f), own => [$own]);
+        is until_scan($s, 1, src => $own), 0, "IPv$f: не потрапляє в scan";
+        is $s->level($own), undef, "IPv$f: і на драбину";
+    }
+};
+
 subtest 'чужі списки' => sub {
     my $s = RosSim->new(scalar gen("trusted_lists NOC\ndeny_lists blk"));
     $s->{net} = { %{ $s->{net} }, NOC => ['192.0.2.0/24'], blk => ['192.0.2.0/25', '198.51.100.0/24'] };

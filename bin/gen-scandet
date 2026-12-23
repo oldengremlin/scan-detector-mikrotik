@@ -149,6 +149,9 @@ sub gen_ladder {
 sub gen_dispatch {
     my $chain = 'scandet';
     out '', '# Dispatcher: trust, already blocked, exemptions, ladder entries.';
+    # Власна адреса роутера: ззовні її можна підробити, і без цього правила
+    # роутер заблокував би сам себе.
+    out rule('filter', $chain, 'src-address-type=local', 'return', 'own address');
     # Чужі списки лише читаємо: правки в них діють одразу, без переустановлення.
     out rule('filter', $chain, "src-address-list=$_->[0]", 'return', $_->[1])
         for [ 'scandet-trusted', 'trusted' ], [ 'scandet-ignore', 'ignore' ],
