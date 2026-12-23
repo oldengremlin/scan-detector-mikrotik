@@ -114,6 +114,15 @@ subtest 'списки й винятки' => sub {
     is until_scan($s, 1, src => '203.0.113.9', proto => 'udp', srcport => 5555), 17, 'UDP-скан';
 };
 
+subtest 'чужі списки' => sub {
+    my $s = RosSim->new(scalar gen("trusted_lists NOC\ndeny_lists blk"));
+    $s->{net} = { %{ $s->{net} }, NOC => ['192.0.2.0/24'], blk => ['192.0.2.0/25', '198.51.100.0/24'] };
+    is until_scan($s, 1, src => '192.0.2.9'), 0, 'trusted_lists сильніший за deny_lists';
+    is $s->packet(src => '198.51.100.7'), 'drop', 'deny: нове зʼєднання';
+    is $s->packet(src => '198.51.100.7', state => 'established', flags => 'ack'), 'pass', 'deny: відповіді на наші зʼєднання проходять';
+    is $s->level('198.51.100.7'), undef, 'deny не засмічує драбину';
+};
+
 subtest 'tarpit і IPv6' => sub {
     my $s = RosSim->new(scalar gen('', set => { action => 'tarpit' }));
     until_scan($s, 1);
@@ -131,6 +140,7 @@ subtest 'хибний конфіг -- помилка, а не тихий .rsc' =
         'невідомий ключ' => ['trustd 192.0.2.1'], 'адреса' => ['block 300.1.1.1'],
         'інʼєкція'       => ['block 1.2.3.4;/system/reset'], 'порт' => ['exempt tcp/70000'],
         'зростання'      => ['', set => { levels => '1m 2m' }], 'тривалість' => ['', set => { scan_timeout => '31x' }],
+        'назва списку'   => ['deny_lists a;b'],
         'hook'           => ['', set => { hooks => 'output' }],
     );
     for (sort keys %bad) {

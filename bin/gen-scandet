@@ -46,7 +46,7 @@ sub check_port {
 
 my %c;
 my %known = map { $_ => 1 } qw(interface_list hooks levels scan_timeout action log
-                               exempt late_udp trusted ignore block);
+                               exempt late_udp trusted ignore block trusted_lists deny_lists);
 open my $fh, '<', $config or die "$config: $!\n";
 while (<$fh>) {
     s/#.*//;
@@ -85,6 +85,10 @@ for my $i (1 .. $#levels) {
 
 # Перевірити всі адреси ДО першого рядка виводу: обірваний .rsc гірший за жодного.
 addr_family($_) for map { @{ $c{$_} // [] } } qw(trusted ignore block);
+
+for my $key (qw(trusted_lists deny_lists)) {
+    /^[\w.-]+$/ or die "$config: хибна назва списку '$_' у '$key'\n" for @{ $c{$key} // [] };
+}
 
 my %exempt;
 for (@{ $c{exempt} // [] }) {
@@ -145,7 +149,11 @@ sub gen_ladder {
 sub gen_dispatch {
     my $chain = 'scandet';
     out '', '# Dispatcher: trust, already blocked, exemptions, ladder entries.';
-    out rule('filter', $chain, "src-address-list=scandet-$_", 'return', $_) for qw(trusted ignore);
+    # Чужі списки лише читаємо: правки в них діють одразу, без переустановлення.
+    out rule('filter', $chain, "src-address-list=$_->[0]", 'return', $_->[1])
+        for [ 'scandet-trusted', 'trusted' ], [ 'scandet-ignore', 'ignore' ],
+            map { [ $_, "trusted list $_" ] } @{ $c{trusted_lists} // [] };
+    out rule('filter', $chain, "src-address-list=$_", 'drop', "deny list $_") for @{ $c{deny_lists} // [] };
     out rule('filter', $chain, 'src-address-list=scandet-scan',
         add_to('scandet-scan', $scan_timeout), 'scan refresh');
     out rule('filter', $chain, 'protocol=tcp src-address-list=scandet-scan', 'tarpit', 'scan tarpit')
