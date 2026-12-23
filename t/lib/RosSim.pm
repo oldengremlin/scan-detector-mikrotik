@@ -60,6 +60,7 @@ sub match {
         my $ok;
         if    ($k eq 'src-address-list')  { my $neg = $v =~ s/^!//; $ok = ($self->listed($v, $p->{src}) xor $neg) }
         elsif ($k eq 'connection-state')  { $ok = grep { $_ eq $p->{state} } split /,/, $v }
+        elsif ($k eq 'src-address-type')  { $ok = $v eq 'local' && grep { $_ eq $p->{src} } @{ $self->{own} // [] } }
         elsif ($k eq 'protocol')          { $ok = $v eq $p->{proto} }
         elsif ($k eq 'in-interface-list') { $ok = $v eq $p->{iface} }
         elsif ($k =~ /^(src|dst)-port$/)  { $ok = grep { $_ == $p->{"$1port"} } split /,/, $v }
