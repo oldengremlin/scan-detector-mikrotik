@@ -1,0 +1,215 @@
+#!/usr/bin/perl
+# gen-scandet -- генерує .rsc з детектором сканування для MikroTik RouterOS.
+#
+#   gen-scandet --family 4|6 [--config FILE]   > scandet-ipv4.rsc
+#   gen-scandet --uninstall --family 4|6       > scandet-uninstall-ipv4.rsc
+#
+# Нічого не застосовує: лише друкує скрипт у stdout.
+use strict;
+use warnings;
+use FindBin;
+use Getopt::Long;
+use Socket qw(inet_pton AF_INET AF_INET6);
+
+my ($config, $family, $uninstall) = ("$FindBin::Bin/../conf/scandet.conf", 4, 0);
+GetOptions('config=s' => \$config, 'family=i' => \$family, 'uninstall' => \$uninstall)
+    && !@ARGV && ($family == 4 || $family == 6)
+    or die "Використання: gen-scandet [--config FILE] [--family 4|6] [--uninstall]\n";
+
+my $FW = $family == 4 ? '/ip firewall' : '/ipv6 firewall';
+
+# ---------------------------------------------------------------- конфіг
+
+sub seconds {
+    my ($d) = @_;
+    my %mul = (w => 604800, d => 86400, h => 3600, m => 60, s => 1);
+    $d =~ /^(?:\d+[wdhms])+$/ or die "$config: хибна тривалість '$d'\n";
+    my $s = 0;
+    $s += $1 * $mul{$2} while $d =~ /(\d+)([wdhms])/g;
+    return $s || die "$config: нульова тривалість '$d'\n";
+}
+
+sub addr_family {
+    my ($a) = @_;
+    my ($ip, $len) = $a =~ m{^([0-9A-Fa-f.:]+)(?:/(\d{1,3}))?$}
+        or die "$config: хибна адреса '$a'\n";
+    return 4 if defined inet_pton(AF_INET,  $ip) && ($len // 32)  <= 32;
+    return 6 if defined inet_pton(AF_INET6, $ip) && ($len // 128) <= 128;
+    die "$config: хибна адреса '$a'\n";
+}
+
+sub check_port {
+    my ($p) = @_;
+    $p =~ /^\d+$/ && $p >= 1 && $p <= 65535 or die "$config: хибний порт '$p'\n";
+    return $p;
+}
+
+my %c;
+my %known = map { $_ => 1 } qw(interface_list hooks levels scan_timeout action log
+                               exempt late_udp trusted ignore block trusted_lists deny_lists);
+open my $fh, '<', $config or die "$config: $!\n";
+while (<$fh>) {
+    s/#.*//;
+    my ($key, @val) = split;
+    next unless defined $key;
+    $known{$key} or die "$config:$.: невідомий ключ '$key'\n";
+    push @{ $c{$key} }, @val;
+}
+close $fh;
+
+sub single {
+    my ($key, $re) = @_;
+    my @v = @{ $c{$key} // [] };
+    @v == 1 && $v[0] =~ /^(?:$re)$/ or die "$config: '$key' -- потрібне рівно одне коректне значення\n";
+    return $v[0];
+}
+
+my $iflist = single('interface_list', qr/[\w.-]+/);
+my $action = single('action', qr/drop|tarpit/);
+my $log    = single('log', qr/yes|no/);
+my $scan_timeout = single('scan_timeout', qr/\w+/);
+seconds($scan_timeout);
+
+my @hooks = @{ $c{hooks} // [] };
+@hooks && !grep { !/^(?:input|forward)$/ } @hooks
+    or die "$config: 'hooks' -- input і/або forward\n";
+
+my @levels = @{ $c{levels} // [] };
+@levels >= 2 or die "$config: 'levels' -- потрібно щонайменше два рівні\n";
+# Якби глибший рівень жив менше за мілкіший, джерело "провалювалось" би назад
+# до вже пройденого рівня -- драбина перестала б бути драбиною.
+for my $i (1 .. $#levels) {
+    seconds($levels[$i]) <= seconds($levels[ $i - 1 ])
+        or die "$config: level$i ($levels[$i]) довший за level", $i - 1, " ($levels[$i-1])\n";
+}
+
+# Перевірити всі адреси ДО першого рядка виводу: обірваний .rsc гірший за жодного.
+addr_family($_) for map { @{ $c{$_} // [] } } qw(trusted ignore block);
+
+for my $key (qw(trusted_lists deny_lists)) {
+    /^[\w.-]+$/ or die "$config: хибна назва списку '$_' у '$key'\n" for @{ $c{$key} // [] };
+}
+
+my %exempt;
+for (@{ $c{exempt} // [] }) {
+    m{^(tcp|udp)/(\d+)$} or die "$config: хибний exempt '$_' (очікується tcp/443)\n";
+    push @{ $exempt{$1} }, check_port($2);
+}
+my @late_udp = map { check_port($_) } @{ $c{late_udp} // [] };
+# Обмеження RouterOS: до 15 портів в одному матчі.
+@$_ <= 15 or die "$config: понад 15 портів в одному правилі\n" for \@late_udp, values %exempt;
+
+# ------------------------------------------------------------ генерація
+
+# Усе наше на роутері впізнається за цим префіксом коментаря -- і тільки за ним.
+my $TAG = 'scandet:';
+
+sub rule {
+    my ($table, $chain, $match, $act, $comment) = @_;
+    return join ' ', "$FW $table add", "chain=$chain", (length $match ? $match : ()),
+        "action=$act", qq{comment="$TAG $comment"};
+}
+
+sub out { print "$_\n" for @_ }
+
+sub add_to { "add-src-to-address-list address-list=$_[0] address-list-timeout=$_[1]" }
+
+sub gen_cleanup {
+    out "# Remove the previous version (dynamic level*/scan entries are kept).",
+        map { qq{$FW $_ remove [find where comment~"^$TAG"]} } qw(filter raw address-list);
+}
+
+sub gen_lists {
+    out '', '# Lists from the config. Entries added on the router by hand are untouched.';
+    for my $list (qw(trusted ignore block)) {
+        my %seen;
+        for my $a (grep { addr_family($_) == $family && !$seen{$_}++ } @{ $c{$list} // [] }) {
+            # Той самий запис, доданий вручну раніше, -- не помилка.
+            out qq|:do { $FW address-list add list=scandet-$list address=$a comment="$TAG conf" } on-error={}|;
+        }
+    }
+}
+
+sub gen_ladder {
+    my $chain = 'scandet-ladder';
+    out '', "# The ladder: add+return per level, deepest first; one packet = one step.";
+    out rule('filter', $chain, 'src-address-list=scandet-level0',
+        add_to('scandet-scan', $scan_timeout), 'level0 -> scan');
+    out rule('filter', $chain, 'src-address-list=scandet-level0',
+        'drop' . ($log eq 'yes' ? ' log=yes log-prefix=scandet-listed' : ''), 'level0 -> drop');
+    for my $i (1 .. $#levels) {
+        my $to = $i - 1;
+        out rule('filter', $chain, "src-address-list=scandet-level$i",
+            add_to("scandet-level$to", $levels[$to]), "level$i -> level$to");
+        out rule('filter', $chain, "src-address-list=scandet-level$i", 'return', "level$i done");
+    }
+    out rule('filter', $chain, '', add_to("scandet-level$#levels", $levels[-1]), "entry -> level$#levels");
+}
+
+sub gen_dispatch {
+    my $chain = 'scandet';
+    out '', '# Dispatcher: trust, already blocked, exemptions, ladder entries.';
+    # Чужі списки лише читаємо: правки в них діють одразу, без переустановлення.
+    out rule('filter', $chain, "src-address-list=$_->[0]", 'return', $_->[1])
+        for [ 'scandet-trusted', 'trusted' ], [ 'scandet-ignore', 'ignore' ],
+            map { [ $_, "trusted list $_" ] } @{ $c{trusted_lists} // [] };
+    out rule('filter', $chain, "src-address-list=$_", 'drop', "deny list $_") for @{ $c{deny_lists} // [] };
+    out rule('filter', $chain, 'src-address-list=scandet-scan',
+        add_to('scandet-scan', $scan_timeout), 'scan refresh');
+    out rule('filter', $chain, 'protocol=tcp src-address-list=scandet-scan', 'tarpit', 'scan tarpit')
+        if $action eq 'tarpit' && $family == 4;
+    out rule('filter', $chain, 'src-address-list=scandet-scan', 'drop', 'scan drop');
+
+    for my $proto (sort keys %exempt) {
+        out rule('filter', $chain, "protocol=$proto dst-port=" . join(',', @{ $exempt{$proto} }),
+            'return', "exempt $proto");
+    }
+    out rule('filter', $chain, 'protocol=udp src-port=' . join(',', @late_udp),
+        'return', 'late udp replies') if @late_udp;
+
+    # Матчі взаємовиключні: пакет, що повернувся з драбини, не має зайти
+    # в неї вдруге через сусіднє правило.
+    my @entries = (
+        [ 'tcp syn',     'connection-state=new protocol=tcp tcp-flags=syn,!fin,!rst,!ack' ],
+        [ 'udp',         'connection-state=new protocol=udp' ],
+        [ 'NULL',        'connection-state=invalid protocol=tcp tcp-flags=!fin,!syn,!rst,!psh,!ack,!urg' ],
+        [ 'FIN/XMAS',    'connection-state=invalid protocol=tcp tcp-flags=fin,!syn,!rst,!ack' ],
+        [ 'SYN+FIN',     'connection-state=invalid protocol=tcp tcp-flags=syn,fin' ],
+        [ 'SYN+RST',     'connection-state=invalid protocol=tcp tcp-flags=syn,rst,!fin' ],
+    );
+    out rule('filter', $chain, $_->[1], 'jump jump-target=scandet-ladder', "entry $_->[0]") for @entries;
+}
+
+sub gen_hooks {
+    out '', '# Permanent block: raw, before conntrack, cuts established connections too.',
+        rule('raw', 'prerouting', 'src-address-list=scandet-block', 'drop', 'block');
+
+    out '', '# Hooks: created last (chains are complete), placed FIRST in input/forward:',
+        '# before "drop invalid" (stealth scans) and before accepts for dst-nat.';
+    for my $hook (@hooks) {
+        my $jump = rule('filter', $hook, "connection-state=new,invalid in-interface-list=$iflist",
+            'jump jump-target=scandet', "hook $hook");
+        out "{", qq|:local first [$FW filter find where chain=$hook !dynamic]|,
+            qq|:if ([:len \$first] > 0) do={|,
+            "$jump place-before=[:pick \$first 0]", '} else={', $jump, '}', '}';
+    }
+}
+
+if ($uninstall) {
+    out "# scan-detector-mikrotik: uninstall, IPv$family";
+    gen_cleanup();
+    out '# Dynamic ladder entries as well.',
+        qq{$FW address-list remove [find where list~"^scandet-(level|scan)"]};
+    exit;
+}
+
+out "# scan-detector-mikrotik, IPv$family. GENERATED by bin/gen-scandet, do not edit.",
+    "# Apply: /import file-name=scandet-ipv$family.rsc",
+    '', '# Fail early: without this interface list the hooks could not be created.',
+    qq|:if ([:len [/interface list find where name="$iflist"]] = 0) do={ :error "scandet: no interface list $iflist" }|, '';
+gen_cleanup();
+gen_lists();
+gen_ladder();
+gen_dispatch();
+gen_hooks();
+out '', ":log info \"scandet: IPv$family installed\"";
