@@ -46,7 +46,7 @@ sub check_port {
 
 my %c;
 my %known = map { $_ => 1 } qw(interface_list hooks levels scan_timeout action log
-                               exempt late_udp trusted ignore block trusted_lists deny_lists);
+                               bypass exempt late_udp trusted ignore block trusted_lists deny_lists);
 open my $fh, '<', $config or die "$config: $!\n";
 while (<$fh>) {
     s/#.*//;
@@ -90,14 +90,17 @@ for my $key (qw(trusted_lists deny_lists)) {
     /^[\w.-]+$/ or die "$config: хибна назва списку '$_' у '$key'\n" for @{ $c{$key} // [] };
 }
 
-my %exempt;
-for (@{ $c{exempt} // [] }) {
-    m{^(tcp|udp)/(\d+)$} or die "$config: хибний exempt '$_' (очікується tcp/443)\n";
-    push @{ $exempt{$1} }, check_port($2);
+my (%bypass, %exempt);
+for ([ bypass => \%bypass ], [ exempt => \%exempt ]) {
+    my ($key, $ports) = @$_;
+    for (@{ $c{$key} // [] }) {
+        m{^(tcp|udp)/(\d+)$} or die "$config: хибний $key '$_' (очікується tcp/443)\n";
+        push @{ $ports->{$1} }, check_port($2);
+    }
 }
 my @late_udp = map { check_port($_) } @{ $c{late_udp} // [] };
 # Обмеження RouterOS: до 15 портів в одному матчі.
-@$_ <= 15 or die "$config: понад 15 портів в одному правилі\n" for \@late_udp, values %exempt;
+@$_ <= 15 or die "$config: понад 15 портів в одному правилі\n" for \@late_udp, values %bypass, values %exempt;
 
 # ------------------------------------------------------------ генерація
 
@@ -146,6 +149,12 @@ sub gen_ladder {
     out rule('filter', $chain, '', add_to("scandet-level$#levels", $levels[-1]), "entry -> level$#levels");
 }
 
+sub port_returns {
+    my ($chain, $name, $ports) = @_;
+    return map { rule('filter', $chain, "protocol=$_ dst-port=" . join(',', @{ $ports->{$_} }),
+        'return', "$name $_") } sort keys %$ports;
+}
+
 sub gen_dispatch {
     my $chain = 'scandet';
     out '', '# Dispatcher: trust, already blocked, exemptions, ladder entries.';
@@ -157,16 +166,15 @@ sub gen_dispatch {
         for [ 'scandet-trusted', 'trusted' ], [ 'scandet-ignore', 'ignore' ],
             map { [ $_, "trusted list $_" ] } @{ $c{trusted_lists} // [] };
     out rule('filter', $chain, "src-address-list=$_", 'drop', "deny list $_") for @{ $c{deny_lists} // [] };
+    # Порти, які лишаються відкритими навіть для заблокованих.
+    out port_returns($chain, 'bypass', \%bypass);
     out rule('filter', $chain, 'src-address-list=scandet-scan',
         add_to('scandet-scan', $scan_timeout), 'scan refresh');
     out rule('filter', $chain, 'protocol=tcp src-address-list=scandet-scan', 'tarpit', 'scan tarpit')
         if $action eq 'tarpit' && $family == 4;
     out rule('filter', $chain, 'src-address-list=scandet-scan', 'drop', 'scan drop');
 
-    for my $proto (sort keys %exempt) {
-        out rule('filter', $chain, "protocol=$proto dst-port=" . join(',', @{ $exempt{$proto} }),
-            'return', "exempt $proto");
-    }
+    out port_returns($chain, 'exempt', \%exempt);
     out rule('filter', $chain, 'protocol=udp src-port=' . join(',', @late_udp),
         'return', 'late udp replies') if @late_udp;
 
@@ -187,14 +195,20 @@ sub gen_hooks {
     out '', '# Permanent block: raw, before conntrack, cuts established connections too.',
         rule('raw', 'prerouting', 'src-address-list=scandet-block', 'drop', 'block');
 
-    out '', '# Hooks: created last (chains are complete), placed FIRST in input/forward:',
-        '# before "drop invalid" (stealth scans) and before accepts for dst-nat.';
+    out '', '# Hooks: created last (chains are complete), placed before the first',
+        '# enabled rule that can match new or invalid: after "accept established",',
+        '# but before "drop invalid" (stealth scans) and accepts for dst-nat.';
     for my $hook (@hooks) {
         my $jump = rule('filter', $hook, "connection-state=new,invalid in-interface-list=$iflist",
             'jump jump-target=scandet', "hook $hook");
-        out "{", qq|:local first [$FW filter find where chain=$hook !dynamic]|,
-            qq|:if ([:len \$first] > 0) do={|,
-            "$jump place-before=[:pick \$first 0]", '} else={', $jump, '}', '}';
+        # Правила, що бачать лише established/related/untracked, гачок пропускає:
+        # їхніх пакетів він однаково не стосується, а порівняння зайве.
+        out '{', ':local before',
+            qq|:foreach r in=[$FW filter find where chain=$hook !dynamic !disabled] do={|,
+            qq|:local st [:tostr [$FW filter get \$r connection-state]]|,
+            q|:if ([:typeof $before] = "nothing" and ([:len $st] = 0 or $st ~ "new\|invalid\|!")) do={:set before $r}|,
+            '}', ':if ([:typeof $before] = "id") do={',
+            "$jump place-before=\$before", '} else={', $jump, '}', '}';
     }
 }
 

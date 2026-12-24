@@ -123,6 +123,17 @@ subtest 'власна адреса роутера' => sub {
     }
 };
 
+subtest 'bypass: відкрито й для заблокованих' => sub {
+    my $s = RosSim->new(scalar gen("bypass udp/51820\nexempt tcp/443\ndeny_lists blk"));
+    $s->{net} = { %{ $s->{net} }, blk => ['198.51.100.0/24'] };
+    my %wg = (proto => 'udp', flags => '', dstport => 51820);
+    is until_scan($s, 1, %wg), 0, 'не рахується';
+    is until_scan($s, 1), 17, 'решта портів рахується';
+    is $s->packet(%wg), 'pass', 'заблокований доходить до bypass-порту';
+    is $s->packet(dstport => 443), 'drop', 'але не до exempt-порту';
+    is $s->packet(%wg, src => '198.51.100.7'), 'drop', 'deny_lists сильніший';
+};
+
 subtest 'чужі списки' => sub {
     my $s = RosSim->new(scalar gen("trusted_lists NOC\ndeny_lists blk"));
     $s->{net} = { %{ $s->{net} }, NOC => ['192.0.2.0/24'], blk => ['192.0.2.0/25', '198.51.100.0/24'] };
@@ -147,7 +158,7 @@ subtest 'tarpit і IPv6' => sub {
 subtest 'хибний конфіг -- помилка, а не тихий .rsc' => sub {
     my %bad = (
         'невідомий ключ' => ['trustd 192.0.2.1'], 'адреса' => ['block 300.1.1.1'],
-        'інʼєкція'       => ['block 1.2.3.4;/system/reset'], 'порт' => ['exempt tcp/70000'],
+        'інʼєкція'       => ['block 1.2.3.4;/system/reset'], 'порт' => ['exempt tcp/70000'], 'bypass' => ['bypass udp/x'],
         'зростання'      => ['', set => { levels => '1m 2m' }], 'тривалість' => ['', set => { scan_timeout => '31x' }],
         'назва списку'   => ['deny_lists a;b'],
         'hook'           => ['', set => { hooks => 'output' }],

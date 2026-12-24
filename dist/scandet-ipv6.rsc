@@ -65,20 +65,29 @@
 # Permanent block: raw, before conntrack, cuts established connections too.
 /ipv6 firewall raw add chain=prerouting src-address-list=scandet-block action=drop comment="scandet: block"
 
-# Hooks: created last (chains are complete), placed FIRST in input/forward:
-# before "drop invalid" (stealth scans) and before accepts for dst-nat.
+# Hooks: created last (chains are complete), placed before the first
+# enabled rule that can match new or invalid: after "accept established",
+# but before "drop invalid" (stealth scans) and accepts for dst-nat.
 {
-:local first [/ipv6 firewall filter find where chain=input !dynamic]
-:if ([:len $first] > 0) do={
-/ipv6 firewall filter add chain=input connection-state=new,invalid in-interface-list=WAN action=jump jump-target=scandet comment="scandet: hook input" place-before=[:pick $first 0]
+:local before
+:foreach r in=[/ipv6 firewall filter find where chain=input !dynamic !disabled] do={
+:local st [:tostr [/ipv6 firewall filter get $r connection-state]]
+:if ([:typeof $before] = "nothing" and ([:len $st] = 0 or $st ~ "new|invalid|!")) do={:set before $r}
+}
+:if ([:typeof $before] = "id") do={
+/ipv6 firewall filter add chain=input connection-state=new,invalid in-interface-list=WAN action=jump jump-target=scandet comment="scandet: hook input" place-before=$before
 } else={
 /ipv6 firewall filter add chain=input connection-state=new,invalid in-interface-list=WAN action=jump jump-target=scandet comment="scandet: hook input"
 }
 }
 {
-:local first [/ipv6 firewall filter find where chain=forward !dynamic]
-:if ([:len $first] > 0) do={
-/ipv6 firewall filter add chain=forward connection-state=new,invalid in-interface-list=WAN action=jump jump-target=scandet comment="scandet: hook forward" place-before=[:pick $first 0]
+:local before
+:foreach r in=[/ipv6 firewall filter find where chain=forward !dynamic !disabled] do={
+:local st [:tostr [/ipv6 firewall filter get $r connection-state]]
+:if ([:typeof $before] = "nothing" and ([:len $st] = 0 or $st ~ "new|invalid|!")) do={:set before $r}
+}
+:if ([:typeof $before] = "id") do={
+/ipv6 firewall filter add chain=forward connection-state=new,invalid in-interface-list=WAN action=jump jump-target=scandet comment="scandet: hook forward" place-before=$before
 } else={
 /ipv6 firewall filter add chain=forward connection-state=new,invalid in-interface-list=WAN action=jump jump-target=scandet comment="scandet: hook forward"
 }
