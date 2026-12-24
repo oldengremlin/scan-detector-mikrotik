@@ -187,14 +187,20 @@ sub gen_hooks {
     out '', '# Permanent block: raw, before conntrack, cuts established connections too.',
         rule('raw', 'prerouting', 'src-address-list=scandet-block', 'drop', 'block');
 
-    out '', '# Hooks: created last (chains are complete), placed FIRST in input/forward:',
-        '# before "drop invalid" (stealth scans) and before accepts for dst-nat.';
+    out '', '# Hooks: created last (chains are complete), placed before the first',
+        '# enabled rule that can match new or invalid: after "accept established",',
+        '# but before "drop invalid" (stealth scans) and accepts for dst-nat.';
     for my $hook (@hooks) {
         my $jump = rule('filter', $hook, "connection-state=new,invalid in-interface-list=$iflist",
             'jump jump-target=scandet', "hook $hook");
-        out "{", qq|:local first [$FW filter find where chain=$hook !dynamic]|,
-            qq|:if ([:len \$first] > 0) do={|,
-            "$jump place-before=[:pick \$first 0]", '} else={', $jump, '}', '}';
+        # Правила, що бачать лише established/related/untracked, гачок пропускає:
+        # їхніх пакетів він однаково не стосується, а порівняння зайве.
+        out '{', ':local before',
+            qq|:foreach r in=[$FW filter find where chain=$hook !dynamic !disabled] do={|,
+            qq|:local st [:tostr [$FW filter get \$r connection-state]]|,
+            q|:if ([:typeof $before] = "nothing" and ([:len $st] = 0 or $st ~ "new\|invalid\|!")) do={:set before $r}|,
+            '}', ':if ([:typeof $before] = "id") do={',
+            "$jump place-before=\$before", '} else={', $jump, '}', '}';
     }
 }
 
