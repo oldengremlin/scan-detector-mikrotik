@@ -48,9 +48,9 @@
 /ip firewall filter add chain=scandet-ladder src-address-list=scandet-level13 action=return comment="scandet: level13 done"
 /ip firewall filter add chain=scandet-ladder src-address-list=scandet-level14 action=add-src-to-address-list address-list=scandet-level13 address-list-timeout=3m comment="scandet: level14 -> level13"
 /ip firewall filter add chain=scandet-ladder src-address-list=scandet-level14 action=return comment="scandet: level14 done"
-/ip firewall filter add chain=scandet-ladder src-address-list=scandet-level15 action=add-src-to-address-list address-list=scandet-level14 address-list-timeout=2m comment="scandet: level15 -> level14"
+/ip firewall filter add chain=scandet-ladder src-address-list=scandet-level15 action=add-src-to-address-list address-list=scandet-level14 address-list-timeout=3m comment="scandet: level15 -> level14"
 /ip firewall filter add chain=scandet-ladder src-address-list=scandet-level15 action=return comment="scandet: level15 done"
-/ip firewall filter add chain=scandet-ladder action=add-src-to-address-list address-list=scandet-level15 address-list-timeout=1m comment="scandet: entry -> level15"
+/ip firewall filter add chain=scandet-ladder action=add-src-to-address-list address-list=scandet-level15 address-list-timeout=3m comment="scandet: entry -> level15"
 
 # Dispatcher: trust, already blocked, exemptions, ladder entries.
 /ip firewall filter add chain=scandet src-address-type=local action=return comment="scandet: own address"
