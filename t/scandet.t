@@ -34,10 +34,13 @@ sub until_scan {
     return 0;
 }
 
+my ($levels) = $base =~ /^levels (.*)$/m;
+my $nft_levels = '3h 2h30m 2h 1h30m 1h 50m 40m 30m 20m 15m 10m 5m 4m 3m 2m 1m';
+
 # Еталон: каскад scan-detector (gen_cascade_chain): "saddr != @i saddr @i+1 add @i".
 sub nft_until_scan {
-    my ($gap) = @_;
-    my @t = map { RosSim::secs($_) } qw(3h 2h30m 2h 1h30m 1h 50m 40m 30m 20m 15m 10m 5m 4m 3m 2m 1m);
+    my ($gap, $lv) = @_;
+    my @t = map { RosSim::secs($_) } split ' ', $lv;
     my @e = (-1) x @t;
     my $now = 0;
     for my $n (1 .. 500) {
@@ -65,12 +68,20 @@ subtest 'артефакт' => sub {
 
 for my $refresh (0, 1) {
     subtest "драбина тотожна nft, refresh=$refresh" => sub {
-        for my $gap (1, 10, 30, 59, 60, 61, 300, 3600) {
-            my $s = RosSim->new($rsc, refresh => $refresh);
-            is until_scan($s, $gap), nft_until_scan($gap), "пауза ${gap}s";
+        for my $lv ($levels, $nft_levels) {
+            my $r = gen('', set => { levels => $lv });
+            for my $gap (1, 10, 30, 59, 60, 61, 179, 180, 300, 3600) {
+                my $s = RosSim->new($r, refresh => $refresh);
+                is until_scan($s, $gap), nft_until_scan($gap, $lv), "...$1, пауза ${gap}s" if $lv =~ /(\S+)$/;
+            }
         }
     };
 }
+
+subtest 'типова драбина: межа паузи' => sub {
+    is until_scan(RosSim->new($rsc), 179), 17, 'раз на 179 с -- ловиться';
+    is until_scan(RosSim->new($rsc), 180), 0, 'раз на 180 с -- ні';
+};
 
 subtest 'один пакет -- не більше одного кроку' => sub {
     my @f = qw(fin syn rst psh ack urg);
